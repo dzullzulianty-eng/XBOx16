@@ -1,0 +1,159 @@
+name: OGX Mobile - Build and Test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ogx-mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    name: Host regression tests (${{ matrix.compiler }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Detect project directory
+        id: project
+        shell: bash
+        run: |
+          if [[ -f settings.gradle ]]; then
+            echo "project_dir=." >> "$GITHUB_OUTPUT"
+          elif [[ -f OGXMobile/settings.gradle ]]; then
+            echo "project_dir=OGXMobile" >> "$GITHUB_OUTPUT"
+          else
+            echo "Cannot find settings.gradle at repository root or in OGXMobile/" >&2
+            exit 1
+          fi
+
+      - name: Show compiler version
+        run: ${{ matrix.compiler }} --version
+
+      - name: Configure Stage 2D and Stage 3A-3F tests
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        run: >-
+          cmake -S app/src/main/cpp -B build-stage3f
+          -DOGX_BUILD_HOST_TESTS=ON
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=${{ matrix.compiler }}
+
+      - name: Build all host test suites
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        run: cmake --build build-stage3f --parallel 2
+
+      - name: Run all host test suites
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        run: ctest --test-dir build-stage3f --output-on-failure
+
+  sanitizer-tests:
+    name: Host tests (AddressSanitizer + UndefinedBehaviorSanitizer)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Detect project directory
+        id: project
+        shell: bash
+        run: |
+          if [[ -f settings.gradle ]]; then
+            echo "project_dir=." >> "$GITHUB_OUTPUT"
+          elif [[ -f OGXMobile/settings.gradle ]]; then
+            echo "project_dir=OGXMobile" >> "$GITHUB_OUTPUT"
+          else
+            echo "Cannot find settings.gradle at repository root or in OGXMobile/" >&2
+            exit 1
+          fi
+
+      - name: Show Clang version
+        run: clang++ --version
+
+      - name: Configure sanitizer build
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        run: |
+          cmake -S app/src/main/cpp -B build-stage3f-sanitize \
+            -DOGX_BUILD_HOST_TESTS=ON \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build sanitizer test suites
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        run: cmake --build build-stage3f-sanitize --parallel 2
+
+      - name: Run sanitizer test suites
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-stage3f-sanitize --output-on-failure
+
+  android-apk:
+    name: Build Android APK (arm64-v8a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Detect project directory
+        id: project
+        shell: bash
+        run: |
+          if [[ -f settings.gradle ]]; then
+            echo "project_dir=." >> "$GITHUB_OUTPUT"
+          elif [[ -f OGXMobile/settings.gradle ]]; then
+            echo "project_dir=OGXMobile" >> "$GITHUB_OUTPUT"
+          else
+            echo "Cannot find settings.gradle at repository root or in OGXMobile/" >&2
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK, NDK and CMake
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-37 build-tools;36.0.0 ndk;30.0.16248370 cmake;3.22.1'
+
+      - name: Build debug APK
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: OGXMobile-debug-arm64-${{ github.sha }}
+          path: ${{ steps.project.outputs.project_dir }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
